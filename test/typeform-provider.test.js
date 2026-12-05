@@ -1,7 +1,15 @@
 /* Copyright © 2022 Seneca Project Contributors, MIT License. */
 
+const { describe, test, before, after, mock: nodeMock } = require('node:test')
+const assert = require('node:assert/strict')
+
 const Fs = require('fs')
 const Http = require('http')
+const Path = require('path')
+
+// npm test runs this file compiled, from dist-test/test. The fixture files
+// stay in test/.
+const TEST_DIR = Path.join(__dirname, '..', '..', 'test')
 
 // Live tests call the Typeform API. They need a Typeform personal access
 // token: test/local-config.js (see local-config-template.js) with the token
@@ -9,8 +17,8 @@ const Http = require('http')
 // Without them the same tests run against a local mock of the Typeform API,
 // and the env plugin gets a dummy token.
 let Config = undefined
-if (Fs.existsSync(__dirname + '/local-config.js')) {
-  Config = require('./local-config')
+if (Fs.existsSync(TEST_DIR + '/local-config.js')) {
+  Config = require(Path.join(TEST_DIR, 'local-config'))
 }
 
 const LIVE = null != Config || !!process.env.TYPEFORM_ACCESSTOKEN
@@ -23,20 +31,18 @@ let mock = null
 
 // The plugin has no option for the API host, so the test adds the
 // documented apiBaseUrl option of the SDK to the client that the plugin
-// creates. The plugin still passes its own token.
+// creates. The plugin still passes its own token. The plugin reads
+// createClient from the SDK module when it loads, so the method is
+// replaced before the plugin is required.
 const mockClients = []
-jest.mock('@typeform/api-client', () => {
-  const actual = jest.requireActual('@typeform/api-client')
-  return {
-    ...actual,
-    createClient: (args) => {
-      const client = actual.createClient(
-        mock ? { ...args, apiBaseUrl: mock.url } : args
-      )
-      mockClients.push(client)
-      return client
-    },
-  }
+const TypeformApiClient = require('@typeform/api-client')
+const actualCreateClient = TypeformApiClient.createClient
+nodeMock.method(TypeformApiClient, 'createClient', (args) => {
+  const client = actualCreateClient(
+    mock ? { ...args, apiBaseUrl: mock.url } : args
+  )
+  mockClients.push(client)
+  return client
 })
 
 const Seneca = require('seneca')
@@ -45,17 +51,17 @@ const SenecaMsgTest = require('seneca-msg-test')
 const TypeformProvider = require('../src/typeform-provider')
 const TypeformProviderDoc = require('../src/TypeformProvider-doc')
 
-const BasicMessages = require('./basic.messages.js')
+const BasicMessages = require(Path.join(TEST_DIR, 'basic.messages.js'))
 
 const MOCK_FORM0_ID = 'Mock0Frm'
 
-beforeAll(async () => {
+before(async () => {
   if (!LIVE) {
     mock = await makeMockTypeformApi()
   }
 })
 
-afterAll(async () => {
+after(async () => {
   if (mock) {
     await mock.close()
   }
@@ -63,17 +69,18 @@ afterAll(async () => {
 
 describe('typeform-provider', () => {
   test('happy', async () => {
-    expect(TypeformProvider).toBeDefined()
-    expect(TypeformProviderDoc).toBeDefined()
+    assert.notEqual(TypeformProvider, undefined)
+    assert.notEqual(TypeformProviderDoc, undefined)
 
     const seneca = await makeSeneca()
 
-    expect(
-      await seneca.post('sys:provider,provider:typeform,get:info')
-    ).toMatchObject({
-      ok: true,
-      name: 'typeform',
-    })
+    assert.partialDeepStrictEqual(
+      await seneca.post('sys:provider,provider:typeform,get:info'),
+      {
+        ok: true,
+        name: 'typeform',
+      }
+    )
 
     await seneca.close()
   })
@@ -84,12 +91,12 @@ describe('typeform-provider', () => {
     await seneca.close()
   })
 
-  test('form-basic', async () => {
+  test('form-basic', { timeout: 20000 }, async () => {
     const seneca = await makeSeneca()
 
     const list = await seneca.entity('provider/typeform/form').list$()
 
-    expect(list.length > 0).toBeTruthy()
+    assert.ok(list.length > 0)
 
     const firstItem = list[0]
 
@@ -97,22 +104,22 @@ describe('typeform-provider', () => {
       .entity('provider/typeform/form')
       .load$(firstItem.id)
 
-    expect(form0.id).toEqual(firstItem.id)
+    assert.equal(form0.id, firstItem.id)
 
     if (mock) {
-      expect(form0.title).toEqual('Mock Form 0')
-      expect(mock.calls.map((c) => c.method + ' ' + c.path)).toEqual([
+      assert.equal(form0.title, 'Mock Form 0')
+      assert.deepEqual(mock.calls.map((c) => c.method + ' ' + c.path), [
         'GET /forms',
         'GET /forms/' + MOCK_FORM0_ID,
       ])
     }
 
     await seneca.close()
-  }, 20000)
+  })
 
   // Live, this test creates and replaces a form in the Typeform account, so
   // it runs only against the mock.
-  ;(LIVE ? test.skip : test)('form-modify', async () => {
+  ;(LIVE ? test.skip : test)('form-modify', { timeout: 20000 }, async () => {
     const seneca = await makeSeneca()
 
     const reqBody = { title: 'Mock Form 1' }
@@ -120,8 +127,8 @@ describe('typeform-provider', () => {
     const form1 = await seneca.entity('provider/typeform/addform').load$({
       data: reqBody,
     })
-    expect(form1.title).toEqual(reqBody.title)
-    expect(form1.id).toBeDefined()
+    assert.equal(form1.title, reqBody.title)
+    assert.notEqual(form1.id, undefined)
 
     const updatedData = {
       ...reqBody,
@@ -133,18 +140,18 @@ describe('typeform-provider', () => {
       data: updatedData,
       override: true,
     })
-    expect(uform1.id).toEqual(form1.id)
-    expect(uform1.title).toEqual(updatedData.title)
+    assert.equal(uform1.id, form1.id)
+    assert.equal(uform1.title, updatedData.title)
 
-    expect(mock.calls.map((c) => c.method + ' ' + c.path)).toEqual([
+    assert.deepEqual(mock.calls.map((c) => c.method + ' ' + c.path), [
       'POST /forms',
       'PUT /forms/' + form1.id,
     ])
-    expect(mock.calls[0].body).toEqual(reqBody)
-    expect(mock.calls[1].body).toEqual(updatedData)
+    assert.deepEqual(mock.calls[0].body, reqBody)
+    assert.deepEqual(mock.calls[1].body, updatedData)
 
     await seneca.close()
-  }, 20000)
+  })
 })
 
 async function makeSeneca() {
@@ -153,7 +160,7 @@ async function makeSeneca() {
     .use('@seneca/entity')
     .use('@seneca/env', {
       // debug: true,
-      file: [__dirname + '/local-env.js;?'],
+      file: [TEST_DIR + '/local-env.js;?'],
       var: {
         $TYPEFORM_ACCESSTOKEN: String,
       },
